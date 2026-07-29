@@ -1,16 +1,16 @@
 # FlashCart
 
-Production-like high-concurrency e-commerce backend built with Go, PostgreSQL, Redis, Kafka and Docker. It demonstrates atomic stock reservation, overselling protection, HTTP idempotency, a transactional outbox, idempotent event processing and graceful shutdown.
+Production-like бэкенд высоконагруженного интернет-магазина, созданный на Go с использованием PostgreSQL, Redis, Kafka и Docker. Проект демонстрирует атомарное резервирование товаров, защиту от overselling, идемпотентность HTTP-запросов, паттерн Transactional Outbox, идемпотентную обработку событий и graceful shutdown.
 
-## Architecture and checkout flow
+## Архитектура и процесс оформления заказа
 
-`catalog-service` owns products and inventory APIs. `order-service` owns Redis carts, checkout, orders, reservations, the outbox publisher and reservation expiration. `payment-worker` consumes `OrderCreated` from the three-partition `order-events` topic and simulates a payment.
+`catalog-service` предоставляет API товаров и складских остатков. `order-service` отвечает за корзины в Redis, оформление и хранение заказов, резервирование товаров, публикацию outbox-событий и обработку истёкших резервов. `payment-worker` читает события `OrderCreated` из топика `order-events`, состоящего из трёх партиций, и имитирует обработку платежа.
 
-During checkout, duplicate lines are merged and sorted by product UUID. Current product snapshots and prices are loaded from PostgreSQL. One transaction conditionally decrements all inventory rows, inserts the order, item snapshots, reservations, pending payment, idempotency result and `OrderCreated`. Any failure rolls everything back. PostgreSQL constraints and conditional updates are the final overselling defense; Redis is never authoritative.
+При оформлении заказа повторяющиеся позиции объединяются и сортируются по UUID товара. Актуальные сведения и цены загружаются из PostgreSQL. Одна транзакция условно уменьшает доступные остатки и создаёт заказ, снимки товарных позиций, резервы, ожидающий платёж, результат идемпотентного запроса и событие `OrderCreated`. При любой ошибке вся транзакция откатывается. Ограничения и условные обновления PostgreSQL являются финальным уровнем защиты от overselling; Redis никогда не выступает источником истины для складских остатков.
 
-The publisher leases outbox rows with `FOR UPDATE SKIP LOCKED`, sends them with `order_id` as the Kafka key and retries with exponential backoff. The payment consumer writes `processed_events` in the same transaction as payment, order and inventory changes, so at-least-once delivery does not repeat the business effect. This does not claim end-to-end exactly-once delivery.
+Outbox publisher получает строки через `FOR UPDATE SKIP LOCKED`, отправляет события с `order_id` в качестве Kafka key и повторяет неудачные попытки с экспоненциальной задержкой. Payment consumer записывает `processed_events` в одной транзакции с изменениями платежа, заказа и остатков. Благодаря этому доставка at-least-once не приводит к повторному бизнес-эффекту. Проект не гарантирует сквозную доставку exactly-once.
 
-## Getting started
+## Быстрый запуск
 
 ```bash
 cp .env.example .env
@@ -18,41 +18,70 @@ docker compose up --build
 make seed
 ```
 
-Catalog is at `localhost:8081`, orders at `localhost:8080`, and Prometheus at `localhost:9090`. Use `docker compose --profile tools up --build` for Kafka UI and Redis Commander.
+Catalog API доступен по адресу `localhost:8081`, Order API — `localhost:8080`, Prometheus — `localhost:9090`. Для запуска Kafka UI и Redis Commander используйте:
 
 ```bash
+docker compose --profile tools up --build
+```
+
+## Примеры API-запросов
+
+```bash
+# Создание товара
 curl -X POST localhost:8081/api/v1/products -H "Content-Type: application/json" -d '{"sku":"PHONE-002","name":"Phone","description":"Demo","price":125000,"currency":"RUB","initial_quantity":10}'
+
+# Получение списка товаров
 curl localhost:8081/api/v1/products
+
+# Добавление товара в корзину
 curl -X PUT localhost:8080/api/v1/carts/CUSTOMER_UUID/items/PRODUCT_UUID -H "Content-Type: application/json" -d '{"quantity":2}'
+
+# Получение корзины
 curl localhost:8080/api/v1/carts/CUSTOMER_UUID
+
+# Оформление заказа из корзины
 curl -X POST localhost:8080/api/v1/carts/CUSTOMER_UUID/checkout -H "Idempotency-Key: checkout-1"
+
+# Прямое создание заказа
 curl -X POST localhost:8080/api/v1/orders -H "Content-Type: application/json" -H "Idempotency-Key: direct-1" -d '{"customer_id":"CUSTOMER_UUID","items":[{"product_id":"PRODUCT_UUID","quantity":1}]}'
+
+# Получение заказа
 curl localhost:8080/api/v1/orders/ORDER_UUID
+
+# Отмена заказа
 curl -X POST localhost:8080/api/v1/orders/ORDER_UUID/cancel
+
+# Получение платежа
 curl localhost:8080/api/v1/orders/ORDER_UUID/payment
+
+# Проверка состояния и метрики
 curl localhost:8080/health
 curl localhost:8080/metrics
 ```
 
-## Data, Redis and events
+Замените `CUSTOMER_UUID`, `PRODUCT_UUID` и `ORDER_UUID` реальными идентификаторами.
 
-PostgreSQL tables are `products`, `inventory`, `orders`, `order_items`, `reservations`, `payments`, `outbox_events`, `processed_events`, and `idempotency_keys`. Product data is snapshotted into order items.
+## Данные, Redis и события
 
-| Redis key | Purpose | TTL | Source of truth |
+В PostgreSQL используются таблицы `products`, `inventory`, `orders`, `order_items`, `reservations`, `payments`, `outbox_events`, `processed_events` и `idempotency_keys`. Данные товара сохраняются в позициях заказа в виде неизменяемого снимка.
+
+| Ключ Redis | Назначение | TTL | Источник истины |
 |---|---|---:|---|
-| `cart:{customer_id}` | JSON cart | `REDIS_CART_TTL` | Redis |
-| `product:{id}` | Cache-aside product | `REDIS_PRODUCT_TTL` | PostgreSQL |
-| `inventory:{id}` | Inventory cache | `REDIS_INVENTORY_TTL` | PostgreSQL |
-| `reservation:{order}:{product}` | Optional fast reservation view | reservation TTL | PostgreSQL |
-| `lock:inventory:{id}` | Short optimization lock | lock TTL | PostgreSQL transaction |
+| `cart:{customer_id}` | Корзина в формате JSON | `REDIS_CART_TTL` | Redis |
+| `product:{id}` | Cache-aside кеш товара | `REDIS_PRODUCT_TTL` | PostgreSQL |
+| `inventory:{id}` | Кеш складского остатка | `REDIS_INVENTORY_TTL` | PostgreSQL |
+| `reservation:{order}:{product}` | Дополнительное быстрое представление резерва | TTL резерва | PostgreSQL |
+| `lock:inventory:{id}` | Кратковременная оптимизационная блокировка | TTL блокировки | Транзакция PostgreSQL |
 
-`OrderCreated`, `OrderPaid`, `PaymentFailed`, `OrderCancelled`, and `ReservationExpired` are emitted to `order-events`; the payment worker consumes only `OrderCreated`.
+События `OrderCreated`, `OrderPaid`, `PaymentFailed`, `OrderCancelled` и `ReservationExpired` публикуются в `order-events`. Payment worker обрабатывает только `OrderCreated`.
 
-## Reliability and failures
+## Надёжность и сценарии отказа
 
-Redis product-cache failures fall back to PostgreSQL and are logged; cart operations require Redis. Kafka outages leave committed events pending in the outbox. A crashed publisher lease is recovered after `OUTBOX_PROCESSING_TIMEOUT`. A worker crash before commit has no business effect, and a crash after commit is deduplicated by `processed_events`. Expired reservations are released from PostgreSQL by a multi-instance-safe worker. Concurrent purchases can succeed only while the conditional inventory update affects a row.
+При сбое товарного кеша Redis сервис читает данные из PostgreSQL и записывает ошибку в лог. Для операций с корзиной Redis необходим. Если Kafka недоступна, зафиксированные события остаются в outbox в ожидании публикации. Захваченные завершившимся publisher строки возвращаются в обработку после `OUTBOX_PROCESSING_TIMEOUT`.
 
-## Testing
+Сбой worker до commit не создаёт бизнес-эффекта. Повторная доставка после commit распознаётся через `processed_events`. Истёкшие резервы освобождаются в PostgreSQL worker-процессом, безопасным для запуска в нескольких экземплярах. Конкурентный заказ может быть создан только в том случае, если условное обновление складского остатка изменило строку.
+
+## Тестирование
 
 ```bash
 make test
@@ -63,14 +92,18 @@ make vet
 make lint
 ```
 
-Unit tests cover validation, normalization, stable request hashing, overflow, state transitions, payment modes and retry delay. Integration tests require Docker and are intentionally separated by the `integration` build tag.
+Unit-тесты проверяют валидацию, нормализацию позиций, стабильность hash запроса, переполнение денежных расчётов, переходы состояний, режимы симулятора платежей и расчёт задержки повторной попытки. Интеграционным тестам необходим Docker; они отделены build-тегом `integration`.
 
-## Configuration and limitations
+## Конфигурация
 
-All supported variables and defaults are in `.env.example`. JSON bodies are size-limited, unknown fields are rejected, SQL is parameterized, logs are structured, request IDs are propagated, and containers run as non-root.
+Все поддерживаемые переменные окружения и значения по умолчанию приведены в [.env.example](.env.example). Размер JSON-запросов ограничен, неизвестные поля запрещены, SQL-запросы параметризованы, логи имеют структурированный формат, request ID передаётся между слоями, контейнеры запускаются от непривилегированного пользователя.
 
-Known limitations: no authentication, real payment provider, delivery, discounts, returns, schema registry, Kubernetes, distributed tracing or cross-service catalog API. This project targets a local production-like demonstration. Future work includes OpenTelemetry, Grafana dashboards, dead-letter topics, authentication, refunds, delivery, load shedding and distributed rate limiting.
+## Известные ограничения
 
-Design details: [architecture](docs/architecture.md), [concurrency](docs/concurrency.md), and [ADRs](docs/decisions/0001-stock-reservation.md).
+В проекте отсутствуют аутентификация, настоящий платёжный провайдер, доставка, скидки, возвраты, Schema Registry, Kubernetes, распределённая трассировка и межсервисный Catalog API. Проект предназначен для локальной production-like демонстрации.
 
-MIT licensed.
+Возможные улучшения: OpenTelemetry, дашборды Grafana, dead-letter topics, аутентификация, возвраты платежей, сервис доставки, load shedding и распределённый rate limiting.
+
+Дополнительная информация приведена в документах об [архитектуре](docs/architecture.md), [конкурентной обработке](docs/concurrency.md) и [архитектурных решениях](docs/decisions/0001-stock-reservation.md).
+
+Проект распространяется по лицензии MIT.
